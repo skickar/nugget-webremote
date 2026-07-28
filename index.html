@@ -70,7 +70,7 @@
 
 <script>
 const VID=0x05ac, PID=0x020b;          // Bad Nugget composite
-let dev=null, epIn=0, epOut=0, dataIf=-1, ctrlIf=-1, liveTimer=null, busy=false;
+let dev=null, epIn=0, epOut=0, dataIf=-1, dataAlt=0, ctrlIf=-1, liveTimer=null, busy=false;
 const $=s=>document.querySelector(s);
 const ctx=$("#oled").getContext("2d");
 const setStatus=t=>{ $("#status").textContent=t; };
@@ -88,11 +88,11 @@ async function connect(){
     await dev.open();
     if(!dev.configuration) await dev.selectConfiguration(1);
     // locate the CDC data interface (class 0x0A) + its bulk endpoints, and the CDC control iface (0x02)
-    dataIf=-1; ctrlIf=-1;
+    dataIf=-1; ctrlIf=-1; dataAlt=0;
     for(const itf of dev.configuration.interfaces){
       for(const alt of itf.alternates){
         if(alt.interfaceClass===0x0A){
-          dataIf=itf.interfaceNumber;
+          dataIf=itf.interfaceNumber; dataAlt=alt.alternateSetting;
           for(const ep of alt.endpoints){
             if(ep.direction==="in")  epIn=ep.endpointNumber;
             if(ep.direction==="out") epOut=ep.endpointNumber;
@@ -101,17 +101,24 @@ async function connect(){
         if(alt.interfaceClass===0x02) ctrlIf=itf.interfaceNumber;
       }
     }
-    if(dataIf<0){ setStatus("No CDC data interface found on the device."); return; }
+    if(dataIf<0) throw new Error("no CDC data interface (0x0A) on this device");
     await dev.claimInterface(dataIf);
+    // ACTIVATE the bulk endpoints — without selecting the alternate, transferOut throws
+    // "endpoint is not part of a claimed and selected alternate interface".
+    try{ await dev.selectAlternateInterface(dataIf, dataAlt); }catch(e){}
     // best-effort: assert DTR+RTS so the CDC is 'connected' (harmless if the stack ignores it)
     if(ctrlIf>=0){
-      try{ await dev.claimInterface(ctrlIf); }catch(e){}
+      try{ await dev.claimInterface(ctrlIf); await dev.selectAlternateInterface(ctrlIf,0); }catch(e){}
       try{ await dev.controlTransferOut({requestType:"class",recipient:"interface",request:0x22,value:0x03,index:ctrlIf}); }catch(e){}
     }
     $("#conn").textContent="Disconnect"; $("#conn").classList.add("on");
     setStatus("Connected. Drive with the D-pad; tap ⟳ Screen or enable live.");
     await dumpScreen();
-  }catch(e){ setStatus("Connect failed: "+e.message); }
+  }catch(e){
+    setStatus("Connect failed: "+e.message);
+    try{ if(dev) await dev.close(); }catch(_){}
+    dev=null;                                  // don't leave a half-open device for the live timer to poke
+  }
 }
 
 async function disconnect(){

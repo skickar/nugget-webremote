@@ -1,0 +1,179 @@
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Nugget Remote</title>
+<style>
+  :root{
+    --bg:#0b0d10; --panel:#14181d; --edge:#232a31; --ink:#e8eef2; --dim:#7d8996;
+    --accent:#39c0c8; --oled:#7fe9ff; --oledbg:#04121a; --warn:#e0564b;
+  }
+  *{box-sizing:border-box; -webkit-tap-highlight-color:transparent}
+  body{margin:0; background:var(--bg); color:var(--ink);
+       font:15px/1.4 ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+       display:flex; flex-direction:column; min-height:100dvh; align-items:center;
+       padding:14px; gap:14px; overscroll-behavior:none}
+  header{width:100%; max-width:460px; display:flex; align-items:center; gap:10px}
+  h1{font-size:16px; margin:0; letter-spacing:.5px; flex:1}
+  h1 small{color:var(--dim); font-weight:400}
+  button{font:inherit; color:var(--ink); background:var(--panel); border:1px solid var(--edge);
+         border-radius:12px; padding:14px; cursor:pointer; user-select:none; touch-action:manipulation}
+  button:active{background:#1c232a; transform:translateY(1px)}
+  button:disabled{opacity:.4}
+  #conn{background:var(--accent); color:#04222a; border-color:transparent; font-weight:700; padding:10px 16px; border-radius:10px}
+  #conn.on{background:var(--panel); color:var(--ink); border:1px solid var(--edge); font-weight:400}
+  .card{width:100%; max-width:460px; background:var(--panel); border:1px solid var(--edge); border-radius:16px; padding:14px}
+  /* OLED */
+  .screen{background:var(--oledbg); border-radius:10px; padding:10px; display:flex; justify-content:center}
+  canvas{width:100%; max-width:420px; image-rendering:pixelated; border-radius:4px;
+         box-shadow:0 0 22px rgba(127,233,255,.10) inset}
+  .screenbar{display:flex; gap:8px; align-items:center; margin-top:10px}
+  .screenbar label{color:var(--dim); display:flex; align-items:center; gap:6px; margin-left:auto}
+  .screenbar button{padding:8px 12px; border-radius:9px}
+  /* D-pad */
+  .pad{display:grid; grid-template-columns:repeat(3,1fr); gap:10px; max-width:300px; margin:0 auto; width:100%}
+  .pad button{aspect-ratio:1; font-size:22px; display:flex; align-items:center; justify-content:center; border-radius:14px}
+  .pad .blank{visibility:hidden}
+  .ab{display:flex; gap:10px; margin-top:12px}
+  .ab button{flex:1; padding:16px; font-weight:700; border-radius:14px}
+  .ab .a{border-color:#2a6; color:#8fe6b4}
+  .ab .b{border-color:#a55; color:#e8a89e}
+  #status{width:100%; max-width:460px; color:var(--dim); font-size:12.5px; min-height:1.4em; text-align:center; word-break:break-word}
+  .hint{color:var(--dim); font-size:12px; text-align:center; max-width:460px}
+</style>
+
+<header>
+  <h1>🐱 Nugget Remote <small>WebUSB</small></h1>
+  <button id="conn">Connect</button>
+</header>
+
+<div class="card">
+  <div class="screen"><canvas id="oled" width="128" height="64"></canvas></div>
+  <div class="screenbar">
+    <button id="refresh">⟳ Screen</button>
+    <label><input type="checkbox" id="live"> live</label>
+  </div>
+</div>
+
+<div class="card">
+  <div class="pad">
+    <span class="blank"></span><button data-k="U">▲</button><span class="blank"></span>
+    <button data-k="L">◀</button><span class="blank"></span><button data-k="R">▶</button>
+    <span class="blank"></span><button data-k="D">▼</button><span class="blank"></span>
+  </div>
+  <div class="ab">
+    <button class="a" data-k="A">A · select / run</button>
+    <button class="b" data-k="B">B · back / stop</button>
+  </div>
+</div>
+
+<div id="status">Not connected. Plug the Nugget into your phone (USB-OTG) and tap Connect.</div>
+<div class="hint">Needs Chrome on Android with WebUSB. If nothing shows in the picker, check the OTG cable.</div>
+
+<script>
+const VID=0x05ac, PID=0x020b;          // Bad Nugget composite
+let dev=null, epIn=0, epOut=0, dataIf=-1, ctrlIf=-1, liveTimer=null, busy=false;
+const $=s=>document.querySelector(s);
+const ctx=$("#oled").getContext("2d");
+const setStatus=t=>{ $("#status").textContent=t; };
+
+function clearScreen(msg){
+  ctx.fillStyle="#04121a"; ctx.fillRect(0,0,128,64);
+  if(msg){ ctx.fillStyle="#35657a"; ctx.font="8px monospace"; ctx.fillText(msg,6,34); }
+}
+clearScreen("not connected");
+
+async function connect(){
+  if(!("usb" in navigator)){ setStatus("WebUSB not available — use Chrome on Android/desktop over HTTPS."); return; }
+  try{
+    dev = await navigator.usb.requestDevice({ filters:[{vendorId:VID, productId:PID}] });
+    await dev.open();
+    if(!dev.configuration) await dev.selectConfiguration(1);
+    // locate the CDC data interface (class 0x0A) + its bulk endpoints, and the CDC control iface (0x02)
+    dataIf=-1; ctrlIf=-1;
+    for(const itf of dev.configuration.interfaces){
+      for(const alt of itf.alternates){
+        if(alt.interfaceClass===0x0A){
+          dataIf=itf.interfaceNumber;
+          for(const ep of alt.endpoints){
+            if(ep.direction==="in")  epIn=ep.endpointNumber;
+            if(ep.direction==="out") epOut=ep.endpointNumber;
+          }
+        }
+        if(alt.interfaceClass===0x02) ctrlIf=itf.interfaceNumber;
+      }
+    }
+    if(dataIf<0){ setStatus("No CDC data interface found on the device."); return; }
+    await dev.claimInterface(dataIf);
+    // best-effort: assert DTR+RTS so the CDC is 'connected' (harmless if the stack ignores it)
+    if(ctrlIf>=0){
+      try{ await dev.claimInterface(ctrlIf); }catch(e){}
+      try{ await dev.controlTransferOut({requestType:"class",recipient:"interface",request:0x22,value:0x03,index:ctrlIf}); }catch(e){}
+    }
+    $("#conn").textContent="Disconnect"; $("#conn").classList.add("on");
+    setStatus("Connected. Drive with the D-pad; tap ⟳ Screen or enable live.");
+    await dumpScreen();
+  }catch(e){ setStatus("Connect failed: "+e.message); }
+}
+
+async function disconnect(){
+  stopLive();
+  try{ if(dev){ await dev.close(); } }catch(e){}
+  dev=null; $("#conn").textContent="Connect"; $("#conn").classList.remove("on");
+  clearScreen("not connected"); setStatus("Disconnected.");
+}
+
+async function send(str){
+  if(!dev) return;
+  await dev.transferOut(epOut, new TextEncoder().encode(str));
+}
+
+// read from the CDC IN endpoint with a timeout (WebUSB transferIn has none of its own)
+function readTimed(ms){
+  return Promise.race([
+    dev.transferIn(epIn, 4096).then(r=> r.data && r.data.byteLength ? new Uint8Array(r.data.buffer) : new Uint8Array()),
+    new Promise(res=>setTimeout(()=>res(null), ms))
+  ]);
+}
+
+async function dumpScreen(){
+  if(!dev || busy) return; busy=true;
+  try{
+    await send("~S\n");
+    let buf="", t0=Date.now();
+    while(Date.now()-t0 < 2500){
+      const chunk = await readTimed(700);
+      if(chunk===null) break;                       // timed out waiting for data
+      buf += String.fromCharCode.apply(null, chunk);
+      const i=buf.indexOf("~SCR ");
+      if(i>=0){ const nl=buf.indexOf("\n", i); if(nl>i){ renderFB(buf.substring(i+5,nl).trim()); return; } }
+    }
+    setStatus("No screen data (retry ⟳). Device may be mid-payload.");
+  }catch(e){ setStatus("Screen read error: "+e.message); }
+  finally{ busy=false; }
+}
+
+// 1024-byte SSD1306 page framebuffer -> 128x64 canvas
+function renderFB(hex){
+  if(hex.length < 2048){ setStatus("Short frame ("+hex.length+" hex)."); return; }
+  const fb=new Uint8Array(1024);
+  for(let i=0;i<1024;i++) fb[i]=parseInt(hex.substr(i*2,2),16);
+  ctx.fillStyle="#04121a"; ctx.fillRect(0,0,128,64);
+  ctx.fillStyle="#7fe9ff";
+  for(let row=0;row<64;row++){ const page=row>>3, bit=1<<(row&7);
+    for(let col=0;col<128;col++){ if(fb[page*128+col]&bit) ctx.fillRect(col,row,1,1); } }
+}
+
+async function press(k){
+  if(!dev){ setStatus("Connect first."); return; }
+  try{ await send("~P"+k+"\n"); }catch(e){ setStatus("Send failed: "+e.message); return; }
+  setTimeout(dumpScreen, 140);            // reflect the new screen state after the press lands
+}
+
+function startLive(){ if(liveTimer) return; liveTimer=setInterval(()=>{ if(!busy) dumpScreen(); }, 650); }
+function stopLive(){ if(liveTimer){ clearInterval(liveTimer); liveTimer=null; } $("#live").checked=false; }
+
+$("#conn").onclick=()=> dev? disconnect() : connect();
+$("#refresh").onclick=dumpScreen;
+$("#live").onchange=e=> e.target.checked? startLive() : stopLive();
+document.querySelectorAll("[data-k]").forEach(b=> b.onclick=()=>press(b.dataset.k));
+if(navigator.usb) navigator.usb.addEventListener("disconnect", ev=>{ if(dev && ev.device===dev) disconnect(); });
+</script>
